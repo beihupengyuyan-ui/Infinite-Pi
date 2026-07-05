@@ -3,9 +3,8 @@ project(InfinitePi)
 
 set(CMAKE_CXX_STANDARD 20)
 
-find_package(Boost REQUIRED COMPONENTS multiprecision)
 find_package(Threads REQUIRED)
 
 add_executable(InfinitePi main.cpp)
 
-target_link_libraries(InfinitePi PRIVATE Boost::multiprecision Threads::Threads)
+target_link_libraries(InfinitePi PRIVATE Threads::Threads)

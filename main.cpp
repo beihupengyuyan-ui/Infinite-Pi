@@ -1,67 +1,470 @@
-#include <iostream>
-#include <iomanip>
-#include <chrono>
-#include <cmath>
-#include <vector>
-#include <limits>
-#include <future>
-#include <thread>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cmath>
+#include <future>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
-#include <boost/multiprecision/cpp_int.hpp>
-#include <boost/multiprecision/cpp_dec_float.hpp>
-
-using boost::multiprecision::cpp_int;
-
-// Maximum decimal precision supported by this program.
-// Increase this value if more digits are required.
 constexpr int MAX_PRECISION = 1100;
+constexpr int EXTRA_GUARD_DIGITS = 20;
 
-// High-precision decimal floating-point type.
-using BigFloat = boost::multiprecision::number<
-        boost::multiprecision::cpp_dec_float<MAX_PRECISION>
->;
+class BigInt {
+public:
+    BigInt() = default;
 
-// This structure stores the integer values used in binary splitting.
-struct BSResult {
-    cpp_int P;
-    cpp_int Q;
-    cpp_int T;
-};
+    BigInt(long long value) {
+        if (value < 0) {
+            negative = true;
+            value = -value;
+        }
+        while (value > 0) {
+            digits.push_back(static_cast<int>(value % BASE));
+            value /= BASE;
+        }
+    }
 
-// This constant is equal to 640320^3 / 24.
-// It is used in the binary splitting form of the Chudnovsky algorithm.
-const cpp_int C3_OVER_24 = cpp_int("10939058860032000");
+    explicit BigInt(const std::string& value) {
+        int pos = 0;
+        if (!value.empty() && value[0] == '-') {
+            negative = true;
+            pos = 1;
+        }
+        for (int i = static_cast<int>(value.size()); i > pos; i -= BASE_DIGITS) {
+            int start = std::max(pos, i - BASE_DIGITS);
+            int length = i - start;
+            digits.push_back(std::stoi(value.substr(start, length)));
+        }
+        trim();
+    }
 
-// Count how many asynchronous tasks are created during parallel binary splitting.
-std::atomic<unsigned int> async_tasks_created{0};
+    bool is_zero() const {
+        return digits.empty();
+    }
 
-// Recursively computes P, Q, and T for the interval [a, b) using sequential binary splitting.
-BSResult binary_split(unsigned int a, unsigned int b) {
-    // Base case: the interval contains exactly one Chudnovsky term.
-    if (b - a == 1) {
-        // Special case for the first term.
-        if (a == 0) {
-            return {
-                    cpp_int(1),
-                    cpp_int(1),
-                    cpp_int(13591409)
-            };
+    std::string to_string() const {
+        if (is_zero()) {
+            return "0";
         }
 
-        cpp_int k = a;
+        std::ostringstream out;
+        if (negative) {
+            out << '-';
+        }
 
-        // Compute P(k).
-        cpp_int P = (6 * k - 5) * (2 * k - 1) * (6 * k - 1);
+        out << digits.back();
+        for (int i = static_cast<int>(digits.size()) - 2; i >= 0; --i) {
+            out << std::setw(BASE_DIGITS) << std::setfill('0') << digits[i];
+        }
+        return out.str();
+    }
 
-        // Compute Q(k).
-        cpp_int Q = k * k * k * C3_OVER_24;
+    long long to_long_long() const {
+        long long result = 0;
+        for (int i = static_cast<int>(digits.size()) - 1; i >= 0; --i) {
+            result = result * BASE + digits[i];
+        }
+        return negative ? -result : result;
+    }
 
-        // Compute T(k).
-        cpp_int T = P * (13591409 + 545140134 * k);
+    BigInt abs() const {
+        BigInt result = *this;
+        result.negative = false;
+        return result;
+    }
 
-        // Chudnovsky terms alternate in sign.
+    BigInt operator-() const {
+        BigInt result = *this;
+        if (!result.is_zero()) {
+            result.negative = !result.negative;
+        }
+        return result;
+    }
+
+    friend bool operator<(const BigInt& lhs, const BigInt& rhs) {
+        if (lhs.negative != rhs.negative) {
+            return lhs.negative;
+        }
+        int cmp = compare_abs(lhs, rhs);
+        return lhs.negative ? cmp > 0 : cmp < 0;
+    }
+
+    friend bool operator==(const BigInt& lhs, const BigInt& rhs) {
+        return lhs.negative == rhs.negative && lhs.digits == rhs.digits;
+    }
+
+    friend bool operator!=(const BigInt& lhs, const BigInt& rhs) {
+        return !(lhs == rhs);
+    }
+
+    friend bool operator>(const BigInt& lhs, const BigInt& rhs) {
+        return rhs < lhs;
+    }
+
+    friend bool operator<=(const BigInt& lhs, const BigInt& rhs) {
+        return !(rhs < lhs);
+    }
+
+    friend bool operator>=(const BigInt& lhs, const BigInt& rhs) {
+        return !(lhs < rhs);
+    }
+
+    friend BigInt operator+(const BigInt& lhs, const BigInt& rhs) {
+        if (lhs.negative == rhs.negative) {
+            BigInt result = add_abs(lhs, rhs);
+            result.negative = lhs.negative;
+            result.trim();
+            return result;
+        }
+
+        int cmp = compare_abs(lhs, rhs);
+        if (cmp == 0) {
+            return BigInt(0);
+        }
+
+        BigInt result = cmp > 0 ? subtract_abs(lhs, rhs) : subtract_abs(rhs, lhs);
+        result.negative = cmp > 0 ? lhs.negative : rhs.negative;
+        result.trim();
+        return result;
+    }
+
+    friend BigInt operator-(const BigInt& lhs, const BigInt& rhs) {
+        return lhs + (-rhs);
+    }
+
+    friend BigInt operator*(const BigInt& lhs, const BigInt& rhs) {
+        if (lhs.is_zero() || rhs.is_zero()) {
+            return BigInt(0);
+        }
+
+        BigInt result;
+        result.negative = lhs.negative != rhs.negative;
+        result.digits.assign(lhs.digits.size() + rhs.digits.size(), 0);
+
+        for (size_t i = 0; i < lhs.digits.size(); ++i) {
+            long long carry = 0;
+            for (size_t j = 0; j < rhs.digits.size() || carry > 0; ++j) {
+                long long current = result.digits[i + j] + carry;
+                if (j < rhs.digits.size()) {
+                    current += 1LL * lhs.digits[i] * rhs.digits[j];
+                }
+                result.digits[i + j] = static_cast<int>(current % BASE);
+                carry = current / BASE;
+            }
+        }
+
+        result.trim();
+        return result;
+    }
+
+    friend BigInt operator/(const BigInt& lhs, const BigInt& rhs) {
+        return divmod(lhs, rhs).first;
+    }
+
+    friend BigInt operator%(const BigInt& lhs, const BigInt& rhs) {
+        return divmod(lhs, rhs).second;
+    }
+
+    BigInt& operator+=(const BigInt& other) {
+        *this = *this + other;
+        return *this;
+    }
+
+    BigInt& operator-=(const BigInt& other) {
+        *this = *this - other;
+        return *this;
+    }
+
+    BigInt& operator*=(const BigInt& other) {
+        *this = *this * other;
+        return *this;
+    }
+
+    BigInt& operator/=(const BigInt& other) {
+        *this = *this / other;
+        return *this;
+    }
+
+    BigInt operator*(int value) const {
+        if (is_zero() || value == 0) {
+            return BigInt(0);
+        }
+
+        BigInt result;
+        long long multiplier = value;
+        result.negative = negative;
+        if (multiplier < 0) {
+            result.negative = !result.negative;
+            multiplier = -multiplier;
+        }
+
+        long long carry = 0;
+        for (int digit : digits) {
+            long long current = digit * multiplier + carry;
+            result.digits.push_back(static_cast<int>(current % BASE));
+            carry = current / BASE;
+        }
+        while (carry > 0) {
+            result.digits.push_back(static_cast<int>(carry % BASE));
+            carry /= BASE;
+        }
+
+        result.trim();
+        return result;
+    }
+
+    BigInt operator/(int value) const {
+        BigInt result;
+        long long divisor = value;
+        result.negative = negative;
+        if (divisor < 0) {
+            result.negative = !result.negative;
+            divisor = -divisor;
+        }
+
+        long long remainder = 0;
+        result.digits.assign(digits.size(), 0);
+        for (int i = static_cast<int>(digits.size()) - 1; i >= 0; --i) {
+            long long current = digits[i] + remainder * BASE;
+            result.digits[i] = static_cast<int>(current / divisor);
+            remainder = current % divisor;
+        }
+
+        result.trim();
+        return result;
+    }
+
+    static BigInt pow10(unsigned int exponent) {
+        BigInt result(1);
+        for (unsigned int i = 0; i < exponent / BASE_DIGITS; ++i) {
+            result.digits.insert(result.digits.begin(), 0);
+        }
+        unsigned int rest = exponent % BASE_DIGITS;
+        for (unsigned int i = 0; i < rest; ++i) {
+            result = result * 10;
+        }
+        result.trim();
+        return result;
+    }
+
+    static BigInt sqrt(const BigInt& value) {
+        if (value.negative) {
+            throw std::runtime_error("Cannot take square root of a negative BigInt");
+        }
+        if (value.is_zero()) {
+            return BigInt(0);
+        }
+
+        unsigned int decimal_digits = static_cast<unsigned int>(value.to_string().size());
+        BigInt x = pow10((decimal_digits + 1) / 2);
+
+        while (true) {
+            BigInt next = (x + value / x) / 2;
+            if (next >= x) {
+                while (x * x > value) {
+                    x -= BigInt(1);
+                }
+                return x;
+            }
+            x = next;
+        }
+    }
+
+private:
+    static constexpr int BASE = 1000000000;
+    static constexpr int BASE_DIGITS = 9;
+
+    std::vector<int> digits;
+    bool negative = false;
+
+    void trim() {
+        while (!digits.empty() && digits.back() == 0) {
+            digits.pop_back();
+        }
+        if (digits.empty()) {
+            negative = false;
+        }
+    }
+
+    static int compare_abs(const BigInt& lhs, const BigInt& rhs) {
+        if (lhs.digits.size() != rhs.digits.size()) {
+            return lhs.digits.size() < rhs.digits.size() ? -1 : 1;
+        }
+        for (int i = static_cast<int>(lhs.digits.size()) - 1; i >= 0; --i) {
+            if (lhs.digits[i] != rhs.digits[i]) {
+                return lhs.digits[i] < rhs.digits[i] ? -1 : 1;
+            }
+        }
+        return 0;
+    }
+
+    static BigInt add_abs(const BigInt& lhs, const BigInt& rhs) {
+        BigInt result;
+        long long carry = 0;
+        size_t size = std::max(lhs.digits.size(), rhs.digits.size());
+        for (size_t i = 0; i < size || carry > 0; ++i) {
+            long long current = carry;
+            if (i < lhs.digits.size()) {
+                current += lhs.digits[i];
+            }
+            if (i < rhs.digits.size()) {
+                current += rhs.digits[i];
+            }
+            result.digits.push_back(static_cast<int>(current % BASE));
+            carry = current / BASE;
+        }
+        return result;
+    }
+
+    static BigInt subtract_abs(const BigInt& lhs, const BigInt& rhs) {
+        BigInt result;
+        long long carry = 0;
+        for (size_t i = 0; i < lhs.digits.size(); ++i) {
+            long long current = lhs.digits[i] - carry - (i < rhs.digits.size() ? rhs.digits[i] : 0);
+            if (current < 0) {
+                current += BASE;
+                carry = 1;
+            } else {
+                carry = 0;
+            }
+            result.digits.push_back(static_cast<int>(current));
+        }
+        result.trim();
+        return result;
+    }
+
+    static std::pair<BigInt, BigInt> divmod(const BigInt& lhs, const BigInt& rhs) {
+        if (rhs.is_zero()) {
+            throw std::runtime_error("Division by zero");
+        }
+
+        BigInt a = lhs.abs();
+        BigInt b = rhs.abs();
+        if (compare_abs(a, b) < 0) {
+            return {BigInt(0), lhs};
+        }
+
+        int norm = BASE / (b.digits.back() + 1);
+        a = a * norm;
+        b = b * norm;
+
+        BigInt quotient;
+        BigInt remainder;
+        quotient.digits.assign(a.digits.size(), 0);
+
+        for (int i = static_cast<int>(a.digits.size()) - 1; i >= 0; --i) {
+            remainder.digits.insert(remainder.digits.begin(), a.digits[i]);
+            remainder.trim();
+
+            long long s1 = remainder.digits.size() <= b.digits.size() ? 0 : remainder.digits[b.digits.size()];
+            long long s2 = remainder.digits.size() < b.digits.size() ? 0 : remainder.digits[b.digits.size() - 1];
+            long long estimate = (BASE * s1 + s2) / b.digits.back();
+            estimate = std::min<long long>(estimate, BASE - 1);
+
+            BigInt product = b * static_cast<int>(estimate);
+            while (remainder < product) {
+                --estimate;
+                product -= b;
+            }
+
+            remainder -= product;
+            quotient.digits[i] = static_cast<int>(estimate);
+        }
+
+        quotient.negative = lhs.negative != rhs.negative;
+        remainder.negative = lhs.negative;
+
+        quotient.trim();
+        remainder.trim();
+        remainder = remainder / norm;
+        return {quotient, remainder};
+    }
+};
+
+class BigFloat {
+public:
+    BigFloat() = default;
+
+    explicit BigFloat(const BigInt& scaled_value) : scaled_value(scaled_value) {}
+
+    static void set_scale(unsigned int decimal_places) {
+        scale = decimal_places;
+        scale_factor = BigInt::pow10(scale);
+    }
+
+    static BigFloat from_integer(long long value) {
+        return BigFloat(BigInt(value) * scale_factor);
+    }
+
+    static BigFloat from_scaled(const BigInt& value) {
+        return BigFloat(value);
+    }
+
+    static BigFloat sqrt(const BigFloat& value) {
+        return BigFloat(BigInt::sqrt(value.scaled_value * scale_factor));
+    }
+
+    std::string to_string(unsigned int decimal_places) const {
+        std::string raw = scaled_value.abs().to_string();
+        if (raw.size() <= scale) {
+            raw.insert(raw.begin(), scale - raw.size() + 1, '0');
+        }
+
+        std::string integer_part = raw.substr(0, raw.size() - scale);
+        std::string fractional_part = raw.substr(raw.size() - scale);
+
+        if (decimal_places < fractional_part.size()) {
+            fractional_part.resize(decimal_places);
+        } else {
+            fractional_part.append(decimal_places - fractional_part.size(), '0');
+        }
+
+        std::string sign = scaled_value < BigInt(0) ? "-" : "";
+        return sign + integer_part + "." + fractional_part;
+    }
+
+    double to_double() const {
+        std::string value = to_string(20);
+        return std::stod(value);
+    }
+
+    const BigInt& raw() const {
+        return scaled_value;
+    }
+
+private:
+    BigInt scaled_value;
+    static inline unsigned int scale = 0;
+    static inline BigInt scale_factor = BigInt(1);
+};
+
+struct BSResult {
+    BigInt P;
+    BigInt Q;
+    BigInt T;
+};
+
+const BigInt C3_OVER_24("10939058860032000");
+std::atomic<unsigned int> async_tasks_created{0};
+
+BSResult binary_split(unsigned int a, unsigned int b) {
+    if (b - a == 1) {
+        if (a == 0) {
+            return {BigInt(1), BigInt(1), BigInt(13591409)};
+        }
+
+        BigInt k(static_cast<long long>(a));
+        BigInt P = (k * 6 - BigInt(5)) * (k * 2 - BigInt(1)) * (k * 6 - BigInt(1));
+        BigInt Q = k * k * k * C3_OVER_24;
+        BigInt T = P * (BigInt(13591409) + BigInt(545140134) * k);
+
         if (a % 2 == 1) {
             T = -T;
         }
@@ -69,25 +472,17 @@ BSResult binary_split(unsigned int a, unsigned int b) {
         return {P, Q, T};
     }
 
-    // Split the interval into two smaller intervals.
     unsigned int m = (a + b) / 2;
-
     BSResult left = binary_split(a, m);
     BSResult right = binary_split(m, b);
 
-    BSResult result;
-
-    // Combine the results from the two intervals.
-    result.P = left.P * right.P;
-    result.Q = left.Q * right.Q;
-    result.T = left.T * right.Q + left.P * right.T;
-
-    return result;
+    return {
+            left.P * right.P,
+            left.Q * right.Q,
+            left.T * right.Q + left.P * right.T
+    };
 }
 
-// Recursively computes P, Q, and T using parallel binary splitting.
-// The function only creates new async tasks up to max_depth.
-// This avoids creating too many threads for small subproblems.
 BSResult binary_split_parallel(
         unsigned int a,
         unsigned int b,
@@ -95,14 +490,11 @@ BSResult binary_split_parallel(
         unsigned int max_depth,
         unsigned int sequential_threshold
 ) {
-    // For small intervals, the overhead of creating threads is larger than the benefit.
     if (b - a <= sequential_threshold || depth >= max_depth) {
         return binary_split(a, b);
     }
 
     unsigned int m = (a + b) / 2;
-
-    // Run the left half asynchronously.
     async_tasks_created++;
 
     auto left_future = std::async(
@@ -115,41 +507,24 @@ BSResult binary_split_parallel(
             sequential_threshold
     );
 
-    // Compute the right half in the current thread.
-    BSResult right = binary_split_parallel(
-            m,
-            b,
-            depth + 1,
-            max_depth,
-            sequential_threshold
-    );
-
-    // Wait for the left half.
+    BSResult right = binary_split_parallel(m, b, depth + 1, max_depth, sequential_threshold);
     BSResult left = left_future.get();
 
-    BSResult result;
-
-    // Combine the results from the two intervals.
-    result.P = left.P * right.P;
-    result.Q = left.Q * right.Q;
-    result.T = left.T * right.Q + left.P * right.T;
-
-    return result;
+    return {
+            left.P * right.P,
+            left.Q * right.Q,
+            left.T * right.Q + left.P * right.T
+    };
 }
 
-// Computes a reasonable maximum parallel recursion depth from the hardware thread count.
 unsigned int get_default_parallel_depth() {
     unsigned int threads = std::thread::hardware_concurrency();
-
-    // If the hardware thread count cannot be detected, use a conservative default.
     if (threads == 0) {
         threads = 4;
     }
 
     unsigned int depth = 0;
     unsigned int tasks = 1;
-
-    // A binary recursion tree with depth d has about 2^d tasks.
     while (tasks * 2 <= threads) {
         tasks *= 2;
         depth++;
@@ -158,83 +533,52 @@ unsigned int get_default_parallel_depth() {
     return std::max(1u, depth);
 }
 
-// Computes pi using the Chudnovsky algorithm with sequential binary splitting.
-BigFloat compute_pi_by_terms_sequential(unsigned int terms) {
-    BSResult result = binary_split(0, terms);
-
-    BigFloat sqrt10005 = sqrt(BigFloat(10005));
-
-    // Final Chudnovsky formula:
-    // pi = 426880 * sqrt(10005) * Q / T
-    BigFloat numerator = BigFloat(426880) * sqrt10005 * BigFloat(result.Q);
-    BigFloat denominator = BigFloat(result.T);
-
-    return numerator / denominator;
+BigFloat finish_chudnovsky_pi(const BSResult& result) {
+    BigInt sqrt10005 = BigInt::sqrt(BigInt(10005) * BigInt::pow10(2 * MAX_PRECISION));
+    BigInt pi_scaled = BigInt(426880) * sqrt10005 * result.Q / result.T;
+    return BigFloat::from_scaled(pi_scaled);
 }
 
-// Computes pi using the Chudnovsky algorithm with parallel binary splitting.
+BigFloat compute_pi_by_terms_sequential(unsigned int terms) {
+    return finish_chudnovsky_pi(binary_split(0, terms));
+}
+
 BigFloat compute_pi_by_terms_parallel(unsigned int terms) {
     unsigned int max_depth = get_default_parallel_depth();
-
-    // This threshold prevents parallel overhead for very small intervals.
     unsigned int sequential_threshold = 8;
 
-    BSResult result = binary_split_parallel(
-            0,
-            terms,
-            0,
-            max_depth,
-            sequential_threshold
-    );
-
-    BigFloat sqrt10005 = sqrt(BigFloat(10005));
-
-    // Final Chudnovsky formula:
-    // pi = 426880 * sqrt(10005) * Q / T
-    BigFloat numerator = BigFloat(426880) * sqrt10005 * BigFloat(result.Q);
-    BigFloat denominator = BigFloat(result.T);
-
-    return numerator / denominator;
+    BSResult result = binary_split_parallel(0, terms, 0, max_depth, sequential_threshold);
+    return finish_chudnovsky_pi(result);
 }
 
-// Estimates how many Chudnovsky terms are needed for a requested number of digits.
 unsigned int estimate_terms_for_digits(unsigned int digits) {
-    // Each Chudnovsky term gives approximately 14.18 decimal digits.
     const double digits_per_term = 14.181647462725477;
-
-    // Add a safety margin to make the last printed digits more reliable.
     return static_cast<unsigned int>(std::ceil((digits + 10) / digits_per_term));
 }
 
-// Checks whether the requested number of digits is supported by MAX_PRECISION.
 bool is_digit_request_valid(unsigned int digits) {
-    return digits + 30 < MAX_PRECISION;
+    return digits + EXTRA_GUARD_DIGITS < MAX_PRECISION;
 }
 
-// Runs one computation and prints pi and sqrt(pi).
 double run_single_computation(unsigned int digits, unsigned int terms, bool use_parallel) {
     async_tasks_created = 0;
+    BigFloat::set_scale(MAX_PRECISION);
 
     auto start = std::chrono::high_resolution_clock::now();
 
-    BigFloat pi;
-    if (use_parallel) {
-        pi = compute_pi_by_terms_parallel(terms);
-    } else {
-        pi = compute_pi_by_terms_sequential(terms);
-    }
-
-    BigFloat sqrt_pi = sqrt(pi);
+    BigFloat pi = use_parallel
+                  ? compute_pi_by_terms_parallel(terms)
+                  : compute_pi_by_terms_sequential(terms);
+    BigFloat sqrt_pi = BigFloat::sqrt(pi);
 
     auto end = std::chrono::high_resolution_clock::now();
-
     std::chrono::duration<double> elapsed = end - start;
 
     std::cout << "\nComputed pi:\n";
-    std::cout << std::fixed << std::setprecision(digits) << pi << "\n";
+    std::cout << pi.to_string(digits) << "\n";
 
     std::cout << "\nComputed sqrt(pi):\n";
-    std::cout << std::fixed << std::setprecision(digits) << sqrt_pi << "\n";
+    std::cout << sqrt_pi.to_string(digits) << "\n";
 
     std::cout << "\nDigits requested: " << digits << "\n";
     std::cout << "Terms used: " << terms << "\n";
@@ -246,60 +590,55 @@ double run_single_computation(unsigned int digits, unsigned int terms, bool use_
         std::cout << "Mode: Sequential binary splitting\n";
     }
 
+    std::cout << "Numeric backend: custom BigInt + custom BigFloat\n";
     std::cout << "Runtime: " << std::fixed << std::setprecision(6)
               << elapsed.count() << " seconds\n";
 
     return elapsed.count();
 }
 
-// Measures the runtime of the sequential implementation.
 double measure_sequential(unsigned int terms) {
+    BigFloat::set_scale(MAX_PRECISION);
     auto start = std::chrono::high_resolution_clock::now();
 
     BigFloat pi = compute_pi_by_terms_sequential(terms);
-    BigFloat sqrt_pi = sqrt(pi);
+    BigFloat sqrt_pi = BigFloat::sqrt(pi);
 
     auto end = std::chrono::high_resolution_clock::now();
 
-    // Use the results so that the compiler cannot remove the computation.
-    volatile double check = pi.convert_to<double>() + sqrt_pi.convert_to<double>();
+    volatile double check = pi.to_double() + sqrt_pi.to_double();
     (void) check;
 
     std::chrono::duration<double> elapsed = end - start;
     return elapsed.count();
 }
 
-// Measures the runtime of the parallel implementation.
 double measure_parallel(unsigned int terms) {
     async_tasks_created = 0;
-
+    BigFloat::set_scale(MAX_PRECISION);
     auto start = std::chrono::high_resolution_clock::now();
 
     BigFloat pi = compute_pi_by_terms_parallel(terms);
-    BigFloat sqrt_pi = sqrt(pi);
+    BigFloat sqrt_pi = BigFloat::sqrt(pi);
 
     auto end = std::chrono::high_resolution_clock::now();
 
-    // Use the results so that the compiler cannot remove the computation.
-    volatile double check = pi.convert_to<double>() + sqrt_pi.convert_to<double>();
+    volatile double check = pi.to_double() + sqrt_pi.to_double();
     (void) check;
 
     std::chrono::duration<double> elapsed = end - start;
     return elapsed.count();
 }
 
-// Runs a benchmark for the Boost C++ implementation.
 void run_basic_benchmark() {
     std::vector<unsigned int> test_digits = {50, 100, 250, 500, 1000};
 
-    std::cout << "\nPerformance benchmark for Boost C++ implementation\n\n";
-
+    std::cout << "\nPerformance benchmark for custom BigInt/BigFloat implementation\n\n";
     std::cout << std::left
               << std::setw(12) << "Digits"
               << std::setw(12) << "Terms"
               << std::setw(22) << "Time"
               << "\n";
-
     std::cout << std::string(46, '-') << "\n";
 
     for (unsigned int digits : test_digits) {
@@ -323,7 +662,6 @@ void run_basic_benchmark() {
     }
 }
 
-// Runs an advanced benchmark comparing sequential and parallel binary splitting.
 void run_parallel_benchmark() {
     std::vector<unsigned int> test_digits = {100, 250, 500, 1000};
 
@@ -333,7 +671,6 @@ void run_parallel_benchmark() {
     std::cout << "\nAdvanced benchmark: sequential vs parallel binary splitting\n";
     std::cout << "Hardware threads detected: " << hardware_threads << "\n";
     std::cout << "Parallel recursion depth: " << parallel_depth << "\n\n";
-
     std::cout << std::left
               << std::setw(12) << "Digits"
               << std::setw(12) << "Terms"
@@ -342,7 +679,6 @@ void run_parallel_benchmark() {
               << std::setw(14) << "AsyncTasks"
               << std::setw(12) << "Speedup"
               << "\n";
-
     std::cout << std::string(86, '-') << "\n";
 
     for (unsigned int digits : test_digits) {
@@ -359,7 +695,6 @@ void run_parallel_benchmark() {
         }
 
         unsigned int terms = estimate_terms_for_digits(digits);
-
         double sequential_time = measure_sequential(terms);
         double parallel_time = measure_parallel(terms);
         unsigned int tasks = async_tasks_created.load();
@@ -377,19 +712,18 @@ void run_parallel_benchmark() {
     }
 
     std::cout << "\nAnalysis guide:\n";
-    std::cout << "If the number of digits is small, the parallel version may be slower because thread creation has overhead.\n";
-    std::cout << "For larger inputs, parallel binary splitting can be faster because the two halves of the recursion tree can be computed at the same time.\n";
-    std::cout << "The speedup is limited by task overhead, memory allocation, big integer multiplication cost, and the final combination step.\n";
+    std::cout << "Small digit counts may run slower in parallel because thread creation has overhead.\n";
+    std::cout << "Larger inputs can benefit because independent halves of the binary-splitting tree run at the same time.\n";
+    std::cout << "Speedup is limited by task overhead, memory allocation, big integer multiplication, and final combination cost.\n";
 }
 
-// Clears invalid input from std::cin.
 void clear_invalid_input() {
     std::cin.clear();
     std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
 }
 
 int main() {
-    std::cout << "Infinite Pi - Chudnovsky Algorithm with Binary Splitting\n";
+    std::cout << "Infinite Pi - Chudnovsky Algorithm with Custom BigInt/BigFloat\n";
     std::cout << "Choose mode:\n";
     std::cout << "1. Input number of terms k\n";
     std::cout << "2. Input number of decimal digits\n";
@@ -430,7 +764,6 @@ int main() {
         }
 
         run_single_computation(digits, terms, false);
-
     } else if (mode == 2) {
         unsigned int digits;
 
@@ -445,18 +778,12 @@ int main() {
         }
 
         unsigned int terms = estimate_terms_for_digits(digits);
-
         std::cout << "Estimated terms needed: " << terms << "\n";
-
-        // Use parallel binary splitting in digit-estimation mode.
         run_single_computation(digits, terms, true);
-
     } else if (mode == 3) {
         run_basic_benchmark();
-
     } else if (mode == 4) {
         run_parallel_benchmark();
-
     } else if (mode == 5) {
         std::cout << "\n========== Mode 1 Example: Basic Task ==========\n";
         run_single_computation(50, 4, false);
@@ -474,7 +801,6 @@ int main() {
 
         std::cout << "\n========== Mode 4: Advanced Parallel Benchmark ==========\n";
         run_parallel_benchmark();
-
     } else {
         std::cout << "Invalid mode.\n";
         return 1;
