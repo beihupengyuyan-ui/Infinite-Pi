@@ -1,0 +1,12 @@
+{
+  "name": "infinite-pi",
+  "version-string": "1.0.0",
+  "features": {
+    "reference": {
+      "description": "Build the optional GMP Chudnovsky reference implementation",
+      "dependencies": [
+        "gmp"
+      ]
+    }
+  }
+}
